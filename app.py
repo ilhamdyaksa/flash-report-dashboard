@@ -1,20 +1,5 @@
 import io
 import os
-
-import io
-import os
-import subprocess
-
-# --- AUTO-INSTALL PLAYWRIGHT BROWSER DI CLOUD ---
-try:
-    # Memeriksa apakah browser sudah ada, jika belum jalankan download
-    subprocess.run(["playwright", "install", "chromium"], check=True)
-except Exception as e:
-    pass
-# ------------------------------------------------
-
-
-
 import json
 import re
 import math
@@ -74,7 +59,7 @@ def fetch_live_api_status(user_4g, pass_4g, token_uso, target_sites):
         
     return site_status_dict, log_msgs
 
-def fetch_raw_hourly_via_playwright(username, password, start_date=None, end_date=None, paket_mss=None):
+def fetch_raw_hourly_via_playwright(username, password, start_date=None, end_date=None, paket_mss=None, max_wait_minutes=25):
     if not start_date: start_date = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
     if not end_date: end_date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
 
@@ -172,31 +157,41 @@ def fetch_raw_hourly_via_playwright(username, password, start_date=None, end_dat
             target_times = [waktu_eksekusi.strftime("%d/%m/%Y %H:%M"), (waktu_eksekusi - timedelta(minutes=1)).strftime("%d/%m/%Y %H:%M"), (waktu_eksekusi + timedelta(minutes=1)).strftime("%d/%m/%Y %H:%M")]
             
             found_ready, target_row = False, None
-            for i in range(25):
+            start_wait = time.time()
+            max_wait_seconds = max_wait_minutes * 60
+            attempt = 0
+
+            while (time.time() - start_wait) < max_wait_seconds:
+                attempt += 1
                 for t_time in target_times:
                     row = page.locator('tr.ant-table-row', has_text=t_time).first
-                    if row.is_visible(): target_row = row; break
+                    if row.is_visible():
+                        target_row = row
+                        break
                 
                 if target_row and target_row.is_visible():
                     if target_row.locator('button, a, span').filter(has_text="Download").first.is_visible():
                         found_ready = True
                         break
                 
-                if (i + 1) % 5 == 0:
+                if attempt % 5 == 0:
                     page.reload(wait_until="domcontentloaded")
                     time.sleep(5)
                 else:
                     tab_form = page.locator('div[role="tab"]').filter(has_text="Form Permintaan KPI BTS").first
                     tab_daftar = page.locator('div[role="tab"]').filter(has_text="Daftar Permintaan Saya").first
                     if tab_form.is_visible() and tab_daftar.is_visible():
-                        tab_form.click(force=True); time.sleep(1); tab_daftar.click(force=True)
-                time.sleep(5)
+                        tab_form.click(force=True)
+                        time.sleep(1.5)
+                        tab_daftar.click(force=True)
+                
+                time.sleep(10)
 
             if not found_ready:
                 browser.close()
-                return None, "Waktu antrean habis (lebih dari 10 menit)."
+                return None, f"Waktu antrean habis (lebih dari {max_wait_minutes} menit)."
 
-            with page.expect_download(timeout=180000) as download_info:
+            with page.expect_download(timeout=300000) as download_info:
                 final_btn = target_row.locator('button, a, span').filter(has_text="Download").first
                 final_btn.scroll_into_view_if_needed()
                 try: final_btn.click(force=True, timeout=5000)
@@ -527,25 +522,31 @@ st.title("Dashboard Laporan Dampak Kejadian")
 st.caption("Kementerian Komunikasi dan Digital — BAKTI")
 
 # --- SIDEBAR 1: DATA MASTER ---
-st.sidebar.header("1. Upload Data Master")
+st.sidebar.header("1. Upload Data Master & Raw")
 file_master = st.sidebar.file_uploader("1. Upload Master Site (Koordinat):", type=["xlsx", "xls", "csv"])
+file_raw_manual = st.sidebar.file_uploader(
+    "2. Upload Raw Hourly OSS (Opsional - Alternatif Scraping):",
+    type=["xlsx", "xls", "csv", "zip"],
+    help="Jika diisi, sistem akan melewati proses web scraping dan langsung memakai file ini."
+)
 
 df_master = pd.DataFrame()
 if file_master is not None:
     df_master = extract_dataframe_from_file(file_master)
     site_col_master = temukan_kolom(df_master, ['site id', 'site_id', 'id site', 'id_site', 'site', 'siteid'])
-    
+
     if site_col_master:
         df_master['site_id_clean'] = df_master[site_col_master].astype(str).str.strip().str.upper()
-        
+
         stored_api_dict = st.session_state.get("api_status_dict", {})
         if stored_api_dict:
             df_master['status'] = df_master['site_id_clean'].map(stored_api_dict).fillna('Unmonitor')
         else:
             df_master['status'] = 'Unmonitor'
-            
+
         for c in ['traffic_mb', 'total_traffic_mb_period', 'max_user']:
-            if c not in df_master.columns: df_master[c] = 0.0
+            if c not in df_master.columns:
+                df_master[c] = 0.0
 
 # --- SIDEBAR 2: PENGATURAN AREA & 1-CLICK AUTOMATION ---
 st.sidebar.markdown("---")
@@ -639,7 +640,9 @@ if not df_master.empty:
                 pl_start_date = st.date_input("Start Date:", datetime.now() - timedelta(days=3))
             with c_ed:
                 pl_end_date = st.date_input("End Date:", datetime.now() - timedelta(days=1))
-
+            
+            pl_max_wait = st.number_input("Batas Waktu Tunggu Scraping (Menit):", min_value=5, max_value=60, value=25, step=5)
+        
         if not temp_result_df.empty:
             st.sidebar.markdown(f"🎯 **Terdeteksi {len(temp_result_df)} Site Terdampak**")
             
@@ -661,20 +664,30 @@ if not df_master.empty:
                         for val in raw_pakets: extracted_nums.extend(re.findall(r'\b(?:[1-9]|1[0-5])\b', val))
                         if extracted_nums: auto_paket_str = ", ".join(sorted(list(set(extracted_nums)), key=lambda x: int(x)))
                     
-                    st.write(f"⏳ [1/3] Menjalankan bot Chromium untuk mengunduh paket MSS [{auto_paket_str}]...")
-                    
-                    df_scraped, msg = fetch_raw_hourly_via_playwright(
-                        pl_user, pl_pass, 
-                        start_date=pl_start_date.strftime("%Y-%m-%d"), 
-                        end_date=pl_end_date.strftime("%Y-%m-%d"),
-                        paket_mss=auto_paket_str
-                    )
-                    
-                    if df_scraped is not None:
-                        st.session_state["raw_hourly_df"] = df_scraped
-                        st.write("✅ Scraping data trafik Hourly selesai!")
+                    if file_raw_manual is not None:
+                        st.write("📂 [1/3] File Raw Hourly manual terdeteksi! Melewati proses scraping...")
+                        df_manual = extract_dataframe_from_file(file_raw_manual)
+                        if not df_manual.empty:
+                            st.session_state["raw_hourly_df"] = df_manual
+                            st.write(f"✅ Berhasil membaca file manual: {file_raw_manual.name}")
+                        else:
+                            st.session_state["raw_hourly_df"] = pd.DataFrame()
+                            st.write("⚠️ File manual kosong atau gagal dibaca.")
                     else:
-                        st.write(f"⚠️ Scraping gagal/dilewati: {msg}")
+                        st.write(f"⏳ [1/3] Menjalankan bot Chromium untuk paket MSS [{auto_paket_str}] (Maks. tunggu {pl_max_wait} menit)...")
+                        df_scraped, msg = fetch_raw_hourly_via_playwright(
+                            pl_user, pl_pass, 
+                            start_date=pl_start_date.strftime("%Y-%m-%d"), 
+                            end_date=pl_end_date.strftime("%Y-%m-%d"),
+                            paket_mss=auto_paket_str,
+                            max_wait_minutes=pl_max_wait
+                        )
+                        
+                        if df_scraped is not None:
+                            st.session_state["raw_hourly_df"] = df_scraped
+                            st.write("✅ Scraping data trafik Hourly selesai!")
+                        else:
+                            st.write(f"⚠️ Scraping gagal/dilewati: {msg}")
 
                     st.write("⏳ [2/3] Mengakses API server BAKTI OSS & USO untuk status Live...")
                     target_sites = tuple(st.session_state["result_df"]['site_id_clean'].unique().tolist())
