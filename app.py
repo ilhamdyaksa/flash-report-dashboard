@@ -18,6 +18,15 @@ from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN
 import streamlit as st
 from playwright.sync_api import sync_playwright
+import streamlit as st
+from playwright.sync_api import sync_playwright
+import subprocess
+
+@st.cache_resource
+def install_playwright_chromium():
+    subprocess.run(["playwright", "install", "chromium"], check=False)
+
+install_playwright_chromium()
 
 # ==========================================
 # 1. FUNGSI API & AUTOMASI PLAYWRIGHT
